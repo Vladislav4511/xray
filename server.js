@@ -8,6 +8,9 @@ const { Pool } = require('pg');
 const PORT = process.env.PORT || 3000;
 if (!process.env.DATABASE_URL) { console.error('Нет переменной DATABASE_URL (строка подключения к Postgres)'); process.exit(1); }
 
+// кто видит вкладку Admin (можно переопределить переменной ADMIN_IDS через запятую)
+const ADMINS = new Set(String(process.env.ADMIN_IDS || '460128395').split(',').map(Number));
+
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 pool.on('error', e => console.error('База:', e.message));
 const q = async (sql, params) => (await pool.query(sql, params)).rows;
@@ -24,7 +27,9 @@ const SCHEMA = [
     to_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     body TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
   `CREATE INDEX IF NOT EXISTS messages_from ON messages (from_id, to_id, id)`,
-  `CREATE INDEX IF NOT EXISTS messages_to ON messages (to_id, from_id, id)`
+  `CREATE INDEX IF NOT EXISTS messages_to ON messages (to_id, from_id, id)`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT NULL DEFAULT false`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS banned BOOLEAN NOT NULL DEFAULT false`
 ];
 
 const sha = s => crypto.createHash('sha256').update(s).digest('hex');
@@ -33,20 +38,22 @@ class ApiError extends Error { constructor(status, message) { super(message); th
 const fail = (status, message) => { throw new ApiError(status, message); };
 
 function cleanName(raw) {
-  const n = String(raw || '').replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e]/g, '').replace(/\s+/g, ' ').trim();
+  const n = String(raw || '').replace(/[✓✔✅☑]/g, '').replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e]/g, '').replace(/\s+/g, ' ').trim();
   if ([...n].length < 2 || [...n].length > 32) fail(400, 'Никнейм: от 2 до 32 символов');
   return n;
 }
 
 // ---------- пользователи и сессии ----------
-const USER_COLS = `id, nickname, (avatar IS NOT NULL) AS has_avatar, avatar_v`;
-const pub = u => ({ id: u.id, nickname: u.nickname, avatar: u.has_avatar ? `/api/avatar/${u.id}?v=${u.avatar_v}` : null });
+const USER_COLS = `id, nickname, (avatar IS NOT NULL) AS has_avatar, avatar_v, verified, banned`;
+const pub = u => u.banned
+  ? { id: u.id, nickname: 'АККАУНТ ЗАБЛОКИРОВАН', avatar: null, banned: true, verified: false }
+  : { id: u.id, nickname: u.nickname, avatar: u.has_avatar ? `/api/avatar/${u.id}?v=${u.avatar_v}` : null, banned: false, verified: u.verified };
 
 async function me(userId) {
   const [u] = await q(`SELECT ${USER_COLS},
     (extract(epoch from name_changed_at + interval '7 days') * 1000)::float8 AS next_name FROM users WHERE id=$1`, [userId]);
   if (!u) fail(401, 'Войди заново');
-  return { ...pub(u), nextNameChange: u.next_name && u.next_name > Date.now() ? u.next_name : null };
+  return { ...pub(u), admin: ADMINS.has(u.id), nextNameChange: u.next_name && u.next_name > Date.now() ? u.next_name : null };
 }
 
 const cookie = (req, value, age) =>
@@ -134,11 +141,37 @@ async function api(req, res, url) {
 
   // дальше — только для вошедших
   const token = readCookie(req, 'xrai');
-  const [session] = token ? await q(`SELECT user_id FROM sessions WHERE token=$1 AND created_at > now() - interval '90 days'`, [sha(token)]) : [];
+  const [session] = token ? await q(`SELECT s.user_id, u.banned FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token=$1 AND s.created_at > now() - interval '90 days'`, [sha(token)]) : [];
   if (!session) fail(401, 'Войди заново');
   const uid = session.user_id;
 
   if (route === 'GET /api/me') return me(uid);
+  // заблокированному доступны только профиль, обновления и выход
+  if (session.banned && route !== 'GET /api/events' && route !== 'POST /api/logout') fail(403, 'Твой аккаунт заблокирован');
+
+  if (route === 'POST /api/admin') {
+    if (!ADMINS.has(uid)) fail(403, 'Только для администрации');
+    const actions = {
+      verify: ['verified', true, 'Галочка выдана'], unverify: ['verified', false, 'Галочка убрана'],
+      ban: ['banned', true, 'Заблокирован'], unban: ['banned', false, 'Разблокирован']
+    };
+    if (!Object.hasOwn(actions, body.action)) fail(400, 'Неизвестное действие');
+    const [column, value, label] = actions[body.action];
+    const id = Number(body.id);
+    if (!/^\d{9}$/.test(String(body.id))) fail(400, 'ID состоит из 9 цифр');
+    if (body.action === 'ban' && ADMINS.has(id)) fail(400, 'Администратора заблокировать нельзя');
+    const [u] = await q(`UPDATE users SET ${column}=$1 WHERE id=$2 RETURNING id, nickname`, [value, id]);
+    if (!u) fail(404, 'Пользователя с таким ID нет');
+    for (const userId of streams.keys()) push(userId, { type: 'refresh' });
+    return { message: `${label}: ${u.nickname} (ID ${u.id})` };
+  }
+
+  if (route === 'GET /api/user') {
+    const [u] = await q(`SELECT ${USER_COLS} FROM users WHERE id=$1`, [Number(url.searchParams.get('id')) | 0]);
+    if (!u) fail(404, 'Пользователь не найден');
+    return pub(u);
+  }
 
   if (route === 'GET /api/events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no' });
@@ -183,9 +216,9 @@ async function api(req, res, url) {
 
   const avatar = /^\/api\/avatar\/(\d{9})$/.exec(url.pathname);
   if (req.method === 'GET' && avatar) {
-    const [u] = await q(`SELECT avatar FROM users WHERE id=$1`, [Number(avatar[1])]);
+    const [u] = await q(`SELECT avatar FROM users WHERE id=$1 AND NOT banned`, [Number(avatar[1])]);
     if (!u || !u.avatar) fail(404, 'Нет фото');
-    res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=31536000' });
+    res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-cache' });
     res.end(Buffer.from(u.avatar.split(',')[1], 'base64'));
     return null;
   }
@@ -194,11 +227,11 @@ async function api(req, res, url) {
     const text = (url.searchParams.get('q') || '').trim().slice(0, 32);
     if (!text) return [];
     const like = '%' + text.replace(/[\\%_]/g, '\\$&') + '%';
-    return (await q(`SELECT ${USER_COLS} FROM users WHERE nickname ILIKE $1 AND id<>$2 ORDER BY length(nickname), nickname LIMIT 30`, [like, uid])).map(pub);
+    return (await q(`SELECT ${USER_COLS} FROM users WHERE nickname ILIKE $1 AND id<>$2 AND NOT banned ORDER BY length(nickname), nickname LIMIT 30`, [like, uid])).map(pub);
   }
 
   if (route === 'GET /api/chats') {
-    const rows = await q(`SELECT u.id, u.nickname, (u.avatar IS NOT NULL) AS has_avatar, u.avatar_v,
+    const rows = await q(`SELECT u.id, u.nickname, (u.avatar IS NOT NULL) AS has_avatar, u.avatar_v, u.verified, u.banned,
         m.from_id, m.body, (extract(epoch from m.created_at) * 1000)::float8 AS time
       FROM (SELECT DISTINCT ON (partner) partner, id FROM (
               SELECT id, CASE WHEN from_id=$1 THEN to_id ELSE from_id END AS partner FROM messages WHERE from_id=$1 OR to_id=$1
@@ -218,8 +251,9 @@ async function api(req, res, url) {
     const to = Number(body.to) | 0;
     const text = String(body.text || '').trim();
     if (!text || text.length > 2000) fail(400, 'Сообщение: от 1 до 2000 символов');
-    const [u] = await q(`SELECT id FROM users WHERE id=$1`, [to]);
+    const [u] = await q(`SELECT banned FROM users WHERE id=$1`, [to]);
     if (!u || to === uid) fail(404, 'Пользователь не найден');
+    if (u.banned) fail(403, 'Этот аккаунт заблокирован, ему нельзя написать');
     const [m] = await q(`INSERT INTO messages (from_id, to_id, body) VALUES ($1,$2,$3) RETURNING ${MSG_COLS}`, [uid, to, text]);
     push(to, { type: 'message', message: m });
     push(uid, { type: 'message', message: m });

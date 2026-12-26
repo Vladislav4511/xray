@@ -49,6 +49,7 @@
     <div id="peer" class="peer"></div>
   </header>
   <div class="scroll" id="messages"></div>
+  <div id="blocked-note" class="note" hidden>Этому аккаунту нельзя написать</div>
   <form id="f-send">
     <textarea id="text" rows="1" maxlength="2000" placeholder="Сообщение"></textarea>
     <button class="send" aria-label="Отправить"><svg viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2.5-6.5z"/></svg></button>
@@ -59,6 +60,18 @@
   <header>
     <button class="icon back" aria-label="Назад"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
     <h2>Настройки</h2>
+  </header>
+  <div class="scroll">
+    <div class="settings" id="summary"></div>
+    <button class="row tab" id="tab-account"><span>👤</span><b>Аккаунт</b><i>›</i></button>
+    <button class="row tab" id="tab-admin" hidden><span>🛡️</span><b>Admin</b><i>›</i></button>
+  </div>
+</section>
+
+<section id="account" class="screen" hidden>
+  <header>
+    <button class="icon back" aria-label="Назад"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <h2>Аккаунт</h2>
   </header>
   <div class="scroll settings">
     <div id="my-avatar"></div>
@@ -76,6 +89,29 @@
     <button class="btn" id="logout">Выйти</button>
     <button class="btn danger" id="delete">Удалить аккаунт</button>
   </div>
+</section>
+
+<section id="admin" class="screen" hidden>
+  <header>
+    <button class="icon back" aria-label="Назад"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <h2>Admin</h2>
+  </header>
+  <div class="scroll settings">
+    <form id="f-admin">
+      <label for="target">ID пользователя</label>
+      <input id="target" inputmode="numeric" maxlength="9" placeholder="123456789">
+      <button type="button" class="main" data-action="verify">Выдать галочку</button>
+      <button type="button" class="btn" data-action="unverify">Убрать галочку</button>
+      <button type="button" class="btn danger" data-action="ban">Забанить</button>
+      <button type="button" class="btn" data-action="unban">Разбанить</button>
+    </form>
+    <div id="admin-result" role="status"></div>
+  </div>
+</section>
+
+<section id="banned" class="screen" hidden>
+  <div class="empty"><div class="big">🚫</div><b>АККАУНТ ЗАБЛОКИРОВАН</b></div>
+  <div class="settings"><button class="btn" id="banned-logout">Выйти</button></div>
 </section>
 
 <dialog id="confirm">

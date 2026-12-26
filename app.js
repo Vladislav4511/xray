@@ -31,17 +31,29 @@ function avatar(user) {
     img.src = user.avatar; img.alt = '';
     return img;
   }
-  return el('div', 'avatar', [...user.nickname][0].toUpperCase());
+  return el('div', 'avatar', user.banned ? '🚫' : [...user.nickname][0].toUpperCase());
 }
 
 const hhmm = t => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 const dayName = t => new Date(t).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
 const isToday = t => new Date(t).toDateString() === new Date().toDateString();
 
+function nameNode(user, tag = 'b') {
+  const n = el(tag, 'name');
+  n.append(el('span', '', user.nickname));
+  if (user.verified) {
+    const v = el('i', 'badge', '✓');
+    v.title = 'Подтверждённый аккаунт';
+    n.append(v);
+  }
+  return n;
+}
+
 function row(user, sub, time) {
   const b = el('button', 'row');
   const info = el('div', 'info');
-  info.append(el('b', '', user.nickname), el('small', '', sub));
+  info.append(nameNode(user), el('small', '', sub));
+  if (my.admin) info.append(el('small', 'uid', 'ID ' + user.id));
   b.append(avatar(user), info);
   if (time) b.append(el('time', '', isToday(time) ? hhmm(time) : new Date(time).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' })));
   b.onclick = () => openChat(user);
@@ -81,8 +93,8 @@ function logoutLocal() {
   my = null; peer = null;
   if (events) events.close();
   events = null;
-  ['#chats', '#messages', '#results'].forEach(s => $(s).replaceChildren());
-  ['#login', '#password', '#newname', '#query', '#text'].forEach(s => $(s).value = '');
+  ['#chats', '#messages', '#results', '#summary', '#admin-result'].forEach(s => $(s).replaceChildren());
+  ['#login', '#password', '#newname', '#query', '#text', '#target'].forEach(s => $(s).value = '');
   show('auth'); authMode(false);
 }
 
@@ -117,7 +129,7 @@ $('#query').oninput = () => {
     const users = text ? await api('search?q=' + encodeURIComponent(text)) : [];
     if (no !== searchNo) return;
     $('#results').replaceChildren(...(users.length
-      ? users.map(u => row(u, 'ID ' + u.id))
+      ? users.map(u => row(u, 'Нажми, чтобы написать'))
       : [el('div', 'empty', text ? 'Никого не нашли' : 'Начни вводить никнейм')]));
   }, 250);
 };
@@ -138,12 +150,21 @@ function addMessage(m) {
   box.scrollTop = box.scrollHeight;
 }
 
+function renderPeer() {
+  const info = el('div', 'info');
+  info.append(nameNode(peer));
+  if (my.admin) info.append(el('small', 'uid', 'ID ' + peer.id));
+  $('#peer').replaceChildren(avatar(peer), info);
+  $('#f-send').hidden = peer.banned;
+  $('#blocked-note').hidden = !peer.banned;
+}
+
 async function openChat(user) {
   peer = user;
-  $('#peer').replaceChildren(avatar(user), el('span', '', user.nickname));
+  renderPeer();
   $('#messages').replaceChildren();
-  $('#text').value = ''; grow();
   show('chat');
+  $('#text').value = ''; grow(); // высоту поля можно считать только когда экран виден
   const list = await api('messages?with=' + user.id);
   if (peer !== user) return;
   if (!list.length) $('#messages').append(el('div', 'empty', 'Напиши первое сообщение'));
@@ -179,8 +200,11 @@ $('.send').onpointerdown = e => e.preventDefault();
 
 // ---------- настройки ----------
 function renderSettings() {
+  const info = el('div', 'muted', 'ID ' + my.id);
+  $('#summary').replaceChildren(avatar(my), nameNode(my, 'strong'), info);
+  $('#tab-admin').hidden = !my.admin;
   $('#my-avatar').replaceChildren(avatar(my));
-  $('#my-name').textContent = my.nickname;
+  $('#my-name').replaceChildren(nameNode(my, 'span'));
   $('#my-id').textContent = 'ID ' + my.id;
   $('#remove-photo').hidden = !my.avatar;
   $('#rename').value = my.nickname;
@@ -189,7 +213,19 @@ function renderSettings() {
     ? 'Сменить можно будет ' + dayName(my.nextNameChange) + ' в ' + hhmm(my.nextNameChange)
     : 'Менять можно раз в неделю';
 }
-$('#open-settings').onclick = () => { $('#settings-error').textContent = ''; renderSettings(); show('settings'); };
+$('#open-settings').onclick = () => { renderSettings(); show('settings'); };
+$('#tab-account').onclick = () => { $('#settings-error').textContent = ''; renderSettings(); show('account'); };
+$('#tab-admin').onclick = () => { $('#admin-result').textContent = ''; show('admin'); };
+
+$('#f-admin').onsubmit = e => e.preventDefault();
+document.querySelectorAll('[data-action]').forEach(b => b.onclick = async () => {
+  const out = $('#admin-result');
+  out.className = ''; out.textContent = '';
+  b.disabled = true;
+  try { out.textContent = (await api('admin', { action: b.dataset.action, id: $('#target').value.trim() })).message; }
+  catch (err) { out.className = 'error'; out.textContent = err.message; }
+  finally { b.disabled = false; }
+});
 
 async function change(path, body) {
   $('#settings-error').textContent = '';
@@ -213,7 +249,7 @@ $('#file').onchange = async () => {
   } catch { $('#settings-error').textContent = 'Не получилось открыть это фото'; }
 };
 
-$('#logout').onclick = async () => { await api('logout', {}); logoutLocal(); };
+$('#logout').onclick = $('#banned-logout').onclick = async () => { await api('logout', {}); logoutLocal(); };
 $('#delete').onclick = () => $('#confirm').showModal();
 $('#no').onclick = () => $('#confirm').close();
 $('#yes').onclick = async () => {
@@ -222,7 +258,25 @@ $('#yes').onclick = async () => {
   catch (err) { $('#settings-error').textContent = err.message; }
 };
 
-document.querySelectorAll('.back').forEach(b => b.onclick = openList);
+document.querySelectorAll('.back').forEach(b => b.onclick = () => {
+  if (b.closest('#account, #admin')) { renderSettings(); show('settings'); }
+  else openList();
+});
+
+// после бана, разбана или выдачи галочки обновляем всё на экране
+async function refresh() {
+  my = await api('me');
+  if (my.banned) { peer = null; $('#confirm').close(); show('banned'); return; }
+  if (!$('#banned').hidden || (!my.admin && !$('#admin').hidden)) return openList();
+  renderSettings();
+  if (!$('#list').hidden) await loadChats();
+  if (!$('#search').hidden) $('#query').oninput();
+  if (peer) {
+    const p = peer;
+    Object.assign(p, await api('user?id=' + p.id));
+    if (peer === p) renderPeer();
+  }
+}
 
 // ---------- запуск ----------
 function listen() {
@@ -230,7 +284,8 @@ function listen() {
   events = new EventSource('/api/events');
   // после обрыва связи подгружаем пропущенное
   events.onopen = async () => {
-    if (!$('#list').hidden) loadChats();
+    await refresh();
+    if (my.banned) return;
     if (peer) { const p = peer; const list = await api('messages?with=' + p.id); if (peer === p) list.forEach(addMessage); }
   };
   events.onmessage = e => {
@@ -240,6 +295,7 @@ function listen() {
       if (peer && (m.from === peer.id || m.to === peer.id)) addMessage(m);
       if (!$('#list').hidden) loadChats();
     }
+    if (data.type === 'refresh') refresh();
     if (data.type === 'gone') {
       if (peer && peer.id === data.id) openList();
       else if (!$('#list').hidden) loadChats();
@@ -250,7 +306,8 @@ function listen() {
 async function start() {
   my = await api('me');
   listen();
-  await openList();
+  if (my.banned) show('banned');
+  else await openList();
 }
 
 start().catch(() => { show('auth'); authMode(false); });
