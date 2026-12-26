@@ -14,14 +14,13 @@
   <div class="auth-box">
     <div class="logo">X</div>
     <h1>X-Rai <span>Mobile</span></h1>
-    <div id="welcome">
-      <p>Войди, чтобы начать общаться</p>
-      <a class="main" href="/auth/yandex">Войти с Яндекс ID</a>
-    </div>
-    <form id="f-name" hidden>
-      <p>Придумай никнейм</p>
-      <input id="newname" maxlength="32" placeholder="Никнейм" autocomplete="nickname" required>
-      <button class="main">Создать аккаунт</button>
+    <form id="f-auth">
+      <p id="auth-title">Вход в аккаунт</p>
+      <input id="login" maxlength="20" placeholder="Логин" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+      <input id="password" type="password" maxlength="100" placeholder="Пароль" autocomplete="current-password" required>
+      <input id="newname" maxlength="32" placeholder="Никнейм (его видят все)" autocomplete="nickname" hidden>
+      <button class="main" id="auth-go">Войти</button>
+      <button type="button" class="link" id="auth-switch">Нет аккаунта? Регистрация</button>
     </form>
     <div class="error" id="auth-error" role="alert"></div>
   </div>

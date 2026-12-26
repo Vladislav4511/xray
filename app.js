@@ -48,37 +48,42 @@ function row(user, sub, time) {
   return b;
 }
 
-// ---------- вход ----------
-function authStep(id) {
-  ['welcome', 'f-name'].forEach(f => $('#' + f).hidden = f !== id);
+// ---------- вход и регистрация ----------
+let registering = false;
+function authMode(value) {
+  registering = value;
+  $('#newname').hidden = !value;
+  $('#newname').required = value;
+  $('#password').autocomplete = value ? 'new-password' : 'current-password';
+  $('#password').placeholder = value ? 'Пароль (от 8 символов)' : 'Пароль';
+  $('#auth-title').textContent = value ? 'Новый аккаунт' : 'Вход в аккаунт';
+  $('#auth-go').textContent = value ? 'Создать аккаунт' : 'Войти';
+  $('#auth-switch').textContent = value ? 'Уже есть аккаунт? Войти' : 'Нет аккаунта? Регистрация';
   $('#auth-error').textContent = '';
-  if (id === 'f-name') $('#newname').focus();
 }
+$('#auth-switch').onclick = () => authMode(!registering);
 
-function submit(form, errorBox, handler) {
-  $(form).onsubmit = async e => {
-    e.preventDefault();
-    const buttons = $(form).querySelectorAll('button');
-    buttons.forEach(b => b.disabled = true);
-    $(errorBox).textContent = '';
-    try { await handler(); }
-    catch (err) { $(errorBox).textContent = err.message; }
-    finally { buttons.forEach(b => b.disabled = false); }
-  };
-}
-
-submit('#f-name', '#auth-error', async () => {
-  await api('register', { nickname: $('#newname').value });
-  await start();
-});
+$('#f-auth').onsubmit = async e => {
+  e.preventDefault();
+  $('#auth-go').disabled = true;
+  $('#auth-error').textContent = '';
+  try {
+    const body = { login: $('#login').value, password: $('#password').value };
+    if (registering) await api('register', { ...body, nickname: $('#newname').value });
+    else await api('login', body);
+    $('#password').value = '';
+    await start();
+  } catch (err) { $('#auth-error').textContent = err.message; }
+  finally { $('#auth-go').disabled = false; }
+};
 
 function logoutLocal() {
   my = null; peer = null;
   if (events) events.close();
   events = null;
   ['#chats', '#messages', '#results'].forEach(s => $(s).replaceChildren());
-  ['#newname', '#query', '#text'].forEach(s => $(s).value = '');
-  show('auth'); authStep('welcome');
+  ['#login', '#password', '#newname', '#query', '#text'].forEach(s => $(s).value = '');
+  show('auth'); authMode(false);
 }
 
 // ---------- список чатов ----------
@@ -248,10 +253,4 @@ async function start() {
   await openList();
 }
 
-const params = new URLSearchParams(location.search);
-history.replaceState(null, '', '/');
-start().catch(() => {
-  show('auth');
-  authStep(params.has('signup') ? 'f-name' : 'welcome');
-  if (params.has('error')) $('#auth-error').textContent = 'Не получилось войти. Попробуй ещё раз';
-});
+start().catch(() => { show('auth'); authMode(false); });

@@ -6,14 +6,7 @@ const crypto = require('crypto');
 const { Pool } = require('pg');
 
 const PORT = process.env.PORT || 3000;
-const CLIENT_ID = process.env.YANDEX_CLIENT_ID;
-const CLIENT_SECRET = process.env.YANDEX_CLIENT_SECRET;
-const BASE_URL = (process.env.BASE_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
-const REDIRECT_URI = BASE_URL + '/auth/callback';
-
-for (const name of ['DATABASE_URL', 'YANDEX_CLIENT_ID', 'YANDEX_CLIENT_SECRET']) {
-  if (!process.env[name]) { console.error('Нет переменной ' + name); process.exit(1); }
-}
+if (!process.env.DATABASE_URL) { console.error('Нет переменной DATABASE_URL (строка подключения к Postgres)'); process.exit(1); }
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 pool.on('error', e => console.error('База:', e.message));
@@ -21,7 +14,7 @@ const q = async (sql, params) => (await pool.query(sql, params)).rows;
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY, yandex_id TEXT UNIQUE NOT NULL, nickname TEXT NOT NULL,
+    id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL, password TEXT NOT NULL, nickname TEXT NOT NULL,
     avatar TEXT, avatar_v INTEGER NOT NULL DEFAULT 0, name_changed_at TIMESTAMPTZ)`,
   `CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -31,9 +24,7 @@ const SCHEMA = [
     to_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     body TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now())`,
   `CREATE INDEX IF NOT EXISTS messages_from ON messages (from_id, to_id, id)`,
-  `CREATE INDEX IF NOT EXISTS messages_to ON messages (to_id, from_id, id)`,
-  `CREATE TABLE IF NOT EXISTS signups (
-    token TEXT PRIMARY KEY, yandex_id TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL)`
+  `CREATE INDEX IF NOT EXISTS messages_to ON messages (to_id, from_id, id)`
 ];
 
 const sha = s => crypto.createHash('sha256').update(s).digest('hex');
@@ -58,61 +49,33 @@ async function me(userId) {
   return { ...pub(u), nextNameChange: u.next_name && u.next_name > Date.now() ? u.next_name : null };
 }
 
-const secure = BASE_URL.startsWith('https:') ? '; Secure' : '';
-const cookie = (name, value, age, sameSite = 'Strict') => `${name}=${value}; HttpOnly; SameSite=${sameSite}; Path=/; Max-Age=${age}${secure}`;
+const cookie = (req, value, age) =>
+  `xrai=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${age}` + (req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '');
 const readCookie = (req, name) => (new RegExp('(?:^|;\\s*)' + name + '=([a-f0-9]{64})').exec(req.headers.cookie || '') || [])[1];
 const newToken = () => crypto.randomBytes(32).toString('hex');
 
-async function login(res, userId) {
+async function startSession(req, res, userId) {
   const token = newToken();
   await q(`INSERT INTO sessions (token, user_id) VALUES ($1,$2)`, [sha(token), userId]);
-  res.setHeader('Set-Cookie', [cookie('xrai', token, 60 * 60 * 24 * 90), cookie('xrai_new', '', 0)]);
+  res.setHeader('Set-Cookie', cookie(req, token, 60 * 60 * 24 * 90));
 }
 
-// ---------- вход через Яндекс ID ----------
-function redirect(res, location) { res.writeHead(302, { Location: location, 'Cache-Control': 'no-store' }); res.end(); }
-
-async function yandexId(code) {
-  const tokenRes = await fetch('https://oauth.yandex.ru/token', {
-    method: 'POST', signal: AbortSignal.timeout(15000),
-    body: new URLSearchParams({ grant_type: 'authorization_code', code, client_id: CLIENT_ID, client_secret: CLIENT_SECRET })
-  });
-  const token = await tokenRes.json();
-  if (!token.access_token) throw new Error('Яндекс не выдал токен: ' + token.error);
-  const infoRes = await fetch('https://login.yandex.ru/info?format=json', {
-    signal: AbortSignal.timeout(15000), headers: { Authorization: 'OAuth ' + token.access_token }
-  });
-  const info = await infoRes.json();
-  if (!info.id) throw new Error('Яндекс не вернул id пользователя');
-  return String(info.id);
+// ---------- пароли и защита от подбора ----------
+const scrypt = require('util').promisify(crypto.scrypt);
+async function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+  return salt + ':' + (await scrypt(password, salt, 32)).toString('hex');
+}
+async function checkPassword(password, stored) {
+  const hash = await hashPassword(password, stored.split(':')[0]);
+  return crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(stored));
 }
 
-async function auth(req, res, url) {
-  if (url.pathname === '/auth/yandex') {
-    // state защищает от подмены входа
-    const state = newToken();
-    res.setHeader('Set-Cookie', cookie('xrai_state', state, 600, 'Lax'));
-    return redirect(res, 'https://oauth.yandex.ru/authorize?' + new URLSearchParams(
-      { response_type: 'code', client_id: CLIENT_ID, redirect_uri: REDIRECT_URI, state }));
-  }
-  const code = url.searchParams.get('code');
-  if (!code || url.searchParams.get('state') !== readCookie(req, 'xrai_state')) return redirect(res, '/?error=login');
-  try {
-    const yid = await yandexId(code);
-    const [u] = await q(`SELECT id FROM users WHERE yandex_id=$1`, [yid]);
-    if (u) await login(res, u.id);
-    else {
-      // новый человек: 10 минут на выбор никнейма
-      const signup = newToken();
-      await q(`DELETE FROM signups WHERE expires_at < now()`);
-      await q(`INSERT INTO signups (token, yandex_id, expires_at) VALUES ($1,$2, now() + interval '10 minutes')`, [sha(signup), yid]);
-      res.setHeader('Set-Cookie', cookie('xrai_new', signup, 600));
-    }
-    redirect(res, u ? '/' : '/?signup=1');
-  } catch (e) {
-    console.error(e.message);
-    redirect(res, '/?error=login');
-  }
+const tries = new Map(); // ключ -> времена попыток за последние 15 минут
+function limit(key, max) {
+  const now = Date.now();
+  const list = (tries.get(key) || []).filter(t => now - t < 15 * 60000);
+  if (list.length >= max) fail(429, 'Слишком много попыток. Подожди 15 минут');
+  list.push(now); tries.set(key, list);
 }
 
 // ---------- живые обновления (Server-Sent Events) ----------
@@ -136,19 +99,36 @@ async function api(req, res, url) {
   const route = req.method + ' ' + url.pathname;
   const body = req.method === 'POST' ? await readBody(req) : {};
 
+  const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+
   if (route === 'POST /api/register') {
+    const login = String(body.login || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    if (!/^[a-z0-9_]{3,20}$/.test(login)) fail(400, 'Логин: 3–20 символов, латинские буквы, цифры и _');
+    if (password.length < 8 || password.length > 100) fail(400, 'Пароль: не короче 8 символов');
     const nickname = cleanName(body.nickname);
-    const signup = readCookie(req, 'xrai_new');
-    const [s] = signup ? await q(`SELECT yandex_id FROM signups WHERE token=$1 AND expires_at > now()`, [sha(signup)]) : [];
-    if (!s) fail(400, 'Время вышло. Войди через Яндекс ещё раз');
+    limit('new ' + ip, 5);
+    const hash = await hashPassword(password);
     let user;
     for (let i = 0; i < 5 && !user; i++) {
-      [user] = await q(`INSERT INTO users (id, yandex_id, nickname) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING id`,
-        [crypto.randomInt(100000000, 1000000000), s.yandex_id, nickname]);
+      [user] = await q(`INSERT INTO users (id, login, password, nickname) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING RETURNING id`,
+        [crypto.randomInt(100000000, 1000000000), login, hash, nickname]);
+      if (!user && (await q(`SELECT 1 AS x FROM users WHERE login=$1`, [login])).length) fail(409, 'Этот логин уже занят');
     }
-    if (!user) fail(409, 'Не получилось создать аккаунт. Попробуй войти ещё раз');
-    await q(`DELETE FROM signups WHERE yandex_id=$1`, [s.yandex_id]);
-    await login(res, user.id);
+    if (!user) fail(500, 'Не получилось создать аккаунт');
+    await startSession(req, res, user.id);
+    return { ok: true };
+  }
+
+  if (route === 'POST /api/login') {
+    const login = String(body.login || '').trim().toLowerCase().slice(0, 20);
+    const password = String(body.password || '').slice(0, 100);
+    limit('ip ' + ip, 30);
+    limit('login ' + login, 10);
+    const [u] = await q(`SELECT id, password FROM users WHERE login=$1`, [login]);
+    if (!u || !(await checkPassword(password, u.password))) fail(400, 'Неверный логин или пароль');
+    tries.delete('login ' + login);
+    await startSession(req, res, u.id);
     return { ok: true };
   }
 
@@ -171,7 +151,7 @@ async function api(req, res, url) {
 
   if (route === 'POST /api/logout') {
     await q(`DELETE FROM sessions WHERE token=$1`, [sha(token)]);
-    res.setHeader('Set-Cookie', cookie('xrai', '', 0));
+    res.setHeader('Set-Cookie', cookie(req, '', 0));
     return { ok: true };
   }
 
@@ -197,7 +177,7 @@ async function api(req, res, url) {
     await q(`DELETE FROM users WHERE id=$1`, [uid]); // сообщения и сессии удаляются вместе с ним
     partners.forEach(p => push(p.id, { type: 'gone', id: uid }));
     for (const r of streams.get(uid) || []) r.end();
-    res.setHeader('Set-Cookie', cookie('xrai', '', 0));
+    res.setHeader('Set-Cookie', cookie(req, '', 0));
     return { ok: true };
   }
 
@@ -265,7 +245,6 @@ const server = http.createServer(async (req, res) => {
       if (data !== null) { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(data)); }
       return;
     }
-    if (url.pathname === '/auth/yandex' || url.pathname === '/auth/callback') return await auth(req, res, url);
     const file = FILES[url.pathname];
     if (!file) { res.writeHead(404); return res.end('Not found'); }
     res.writeHead(200, { 'Content-Type': file[1], 'Cache-Control': 'no-cache' });
@@ -280,5 +259,5 @@ const server = http.createServer(async (req, res) => {
 
 (async () => {
   for (const sql of SCHEMA) await pool.query(sql);
-  server.listen(PORT, () => console.log(`X-Rai Mobile: порт ${PORT}, Redirect URI: ${REDIRECT_URI}`));
+  server.listen(PORT, () => console.log(`X-Rai Mobile: порт ${PORT}`));
 })().catch(e => { console.error('Не удалось запустить:', e.message); process.exit(1); });

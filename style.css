@@ -22,10 +22,10 @@ input:disabled, button:disabled { opacity:.45; cursor:default; }
 .auth-box { width:100%; max-width:320px; text-align:center; }
 .logo { width:84px; height:84px; margin:0 auto 14px; border-radius:24px; background:var(--green); color:#000; font-size:52px; font-weight:900; display:grid; place-items:center; box-shadow:0 0 40px #22e06b55; }
 h1 { margin-bottom:28px; }
-form p, #welcome p { color:var(--muted); margin-bottom:12px; }
+form p { color:var(--muted); margin-bottom:12px; }
 .auth-box input { text-align:center; font-size:19px; margin-bottom:12px; }
 .main, .btn { display:block; width:100%; border-radius:12px; padding:13px; text-align:center; font-weight:700; }
-.main { background:var(--green); color:#000; border:0; text-decoration:none; }
+.main { background:var(--green); color:#000; border:0; }
 .btn { background:var(--panel); border:1px solid var(--deep); }
 .link { background:none; border:0; color:var(--green); padding:10px; }
 .error { color:#ff7a7a; min-height:22px; margin-top:10px; text-align:center; }
